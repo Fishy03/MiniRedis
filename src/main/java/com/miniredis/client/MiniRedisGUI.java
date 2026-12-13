@@ -1,6 +1,7 @@
 
 package com.miniredis.client;
 
+import javax.swing.ImageIcon;
 import javax.swing.*;
 import java.awt.*;
 import java.io.*;
@@ -21,6 +22,10 @@ public class MiniRedisGUI extends JFrame {
 
     public MiniRedisGUI() {
         setTitle("MiniRedis - Database Client");
+        ImageIcon icon = new ImageIcon(
+            getClass().getResource("/miniredis-icon.png")
+        );
+        setIconImage(icon.getImage());
         setSize(750, 700);
         setMinimumSize(new Dimension(700, 650));
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
