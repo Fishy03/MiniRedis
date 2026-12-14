@@ -1,13 +1,16 @@
 package com.miniredis.store;
 
 import java.io.EOFException;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.zip.CRC32;
 
 public class DiskBackedStore implements Store, AutoCloseable {
@@ -330,6 +333,42 @@ public class DiskBackedStore implements Store, AutoCloseable {
   }
 
   @Override
+  public synchronized Set<String> keys() {
+    Set<String> activeKeys = new HashSet<>(index.keySet());
+    Set<String> result = new HashSet<>();
+
+    for (String key : activeKeys) {
+      if (get(key) != null) {
+        result.add(key);
+      }
+    }
+
+    return result;
+  }
+
+  @Override
+  public synchronized Map<String, Long> stats() {
+    long persistent = 0;
+    long expiring = 0;
+    for (String key : new HashSet<>(index.keySet())) {
+      long remaining = ttl(key);
+      if (remaining == -2) continue;
+      if (remaining == -1) persistent++;
+      else expiring++;
+    }
+    Map<String, Long> result = new HashMap<>();
+    result.put("keys", persistent + expiring);
+    result.put("persistent", persistent);
+    result.put("expiring", expiring);
+    try {
+      result.put("storageBytes", file.length());
+    } catch (IOException e) {
+      throw new IllegalStateException("Could not read database file size", e);
+    }
+    return result;
+  }
+
+  @Override
   public synchronized void close() throws IOException {
     file.close();
   }
@@ -362,6 +401,131 @@ public class DiskBackedStore implements Store, AutoCloseable {
     }
 
     target.writeInt((int) crc.getValue());
+  }
+
+
+  /**
+   * Streams a stored value to a length-prefixed output without allocating a byte[]
+   * for the complete value. CRC is verified in a first bounded-memory pass.
+   */
+  @Override
+  public synchronized void writeValueTo(String key, DataOutputStream output, int chunkSize) throws IOException {
+    requireKey(key);
+    if (chunkSize <= 0) throw new IllegalArgumentException("Chunk size must be positive");
+
+    Long position = index.get(key);
+    if (position == null) {
+      output.writeLong(-1L);
+      output.flush();
+      return;
+    }
+
+    StreamRecord record = inspectRecordForStreaming(position, key, chunkSize);
+    if (record == null) {
+      output.writeLong(-1L);
+      output.flush();
+      return;
+    }
+
+    output.writeLong(record.valueLength);
+    byte[] buffer = new byte[Math.min(chunkSize, 1024 * 1024)];
+    long remaining = record.valueLength;
+    file.seek(record.valueStart);
+
+    while (remaining > 0) {
+      int count = (int) Math.min(buffer.length, remaining);
+      file.readFully(buffer, 0, count);
+      output.write(buffer, 0, count);
+      remaining -= count;
+    }
+    output.flush();
+  }
+
+  private StreamRecord inspectRecordForStreaming(long position, String requestedKey, int chunkSize)
+      throws IOException {
+    long fileLength = file.length();
+    file.seek(position);
+
+    if (fileLength - file.getFilePointer() < Integer.BYTES) throw new EOFException("Incomplete record");
+    int marker = file.readInt();
+    boolean versioned = marker == RECORD_MAGIC;
+    int keyLength;
+
+    if (versioned) {
+      if (fileLength - file.getFilePointer() < 2L * Integer.BYTES) throw new EOFException("Incomplete header");
+      int version = file.readInt();
+      if (version != RECORD_VERSION) throw new IOException("Unsupported record version: " + version);
+      keyLength = file.readInt();
+    } else {
+      keyLength = marker;
+    }
+
+    if (keyLength < 0 || keyLength > fileLength - file.getFilePointer()) {
+      throw new IOException("Invalid key length at " + position);
+    }
+
+    byte[] keyBytes = new byte[keyLength];
+    file.readFully(keyBytes);
+    String storedKey = new String(keyBytes, StandardCharsets.UTF_8);
+    if (!requestedKey.equals(storedKey)) throw new IOException("Index points to a different key record");
+
+    if (fileLength - file.getFilePointer() < Long.BYTES + Integer.BYTES) {
+      throw new EOFException("Incomplete value header");
+    }
+
+    long expiry = file.readLong();
+    int valueLength = file.readInt();
+    long valueStart = file.getFilePointer();
+
+    if (valueLength == -1) return null;
+    if (valueLength < 0 || (long) valueLength > fileLength - valueStart) {
+      throw new IOException("Invalid value length at " + position);
+    }
+
+    long checksumPosition = valueStart + valueLength;
+    if (versioned && checksumPosition + Integer.BYTES > fileLength) {
+      throw new EOFException("Incomplete record checksum");
+    }
+
+    if (expiry != NO_EXPIRY && expiry <= System.currentTimeMillis()) {
+      append(requestedKey, null, NO_EXPIRY);
+      return null;
+    }
+
+    if (versioned) {
+      CRC32 crc = new CRC32();
+      crc.update(keyBytes);
+      crc.update(ByteBuffer.allocate(Long.BYTES + Integer.BYTES)
+          .putLong(expiry).putInt(valueLength).array());
+
+      byte[] buffer = new byte[Math.min(chunkSize, 1024 * 1024)];
+      file.seek(valueStart);
+      long remaining = valueLength;
+      while (remaining > 0) {
+        int count = (int) Math.min(buffer.length, remaining);
+        file.readFully(buffer, 0, count);
+        crc.update(buffer, 0, count);
+        remaining -= count;
+      }
+
+      file.seek(checksumPosition);
+      int expectedChecksum = file.readInt();
+      if ((int) crc.getValue() != expectedChecksum) {
+        throw new IOException("Checksum mismatch at position " + position);
+      }
+    }
+
+    return new StreamRecord(valueStart, valueLength);
+  }
+
+  private static final class StreamRecord {
+    final long valueStart;
+    final int valueLength;
+
+    StreamRecord(long valueStart, int valueLength) {
+      this.valueStart = valueStart;
+      this.valueLength = valueLength;
+    }
   }
 
   private static class Record {
